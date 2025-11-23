@@ -283,11 +283,79 @@ def process_epub(epub_path: str, output_dir: str) -> Book:
     return final_book
 
 
-def save_to_pickle(book: Book, output_dir: str):
-    p_path = os.path.join(output_dir, 'book.pkl')
-    with open(p_path, 'wb') as f:
-        pickle.dump(book, f)
-    print(f"Saved structured data to {p_path}")
+def save_to_db(book: Book, output_dir: str):
+    """Saves the book object to the SQLite database."""
+    import json
+    from database import get_db_connection, init_db
+
+    # Ensure DB exists
+    init_db()
+    conn = get_db_connection()
+    c = conn.cursor()
+
+    # 1. Insert Book
+    # Use the directory name as the ID for now, or generate a UUID. 
+    # The previous system used the folder name (e.g. 'dracula_data') as the ID.
+    # Let's stick to that for consistency, or just use the sanitized title.
+    # Actually, let's use the folder name derived from the filename as the ID to keep it simple.
+    book_id = os.path.basename(output_dir)
+
+    # Serialize TOC
+    # We need to convert TOCEntry objects to dicts for JSON serialization
+    def toc_to_dict(toc_list):
+        res = []
+        for item in toc_list:
+            res.append({
+                "title": item.title,
+                "href": item.href,
+                "file_href": item.file_href,
+                "anchor": item.anchor,
+                "children": toc_to_dict(item.children)
+            })
+        return res
+
+    toc_json = json.dumps(toc_to_dict(book.toc))
+    
+    # Upsert Book
+    c.execute('''
+        INSERT OR REPLACE INTO books 
+        (id, title, author, language, description, publisher, date, cover_path, source_file, processed_at, toc_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (
+        book_id,
+        book.metadata.title,
+        ", ".join(book.metadata.authors),
+        book.metadata.language,
+        book.metadata.description,
+        book.metadata.publisher,
+        book.metadata.date,
+        "", # Cover path - TODO: extract cover
+        book.source_file,
+        book.processed_at,
+        toc_json
+    ))
+
+    # 2. Insert Chapters
+    # First, delete existing chapters for this book to avoid duplicates on re-import
+    c.execute('DELETE FROM chapters WHERE book_id = ?', (book_id,))
+
+    for chapter in book.spine:
+        c.execute('''
+            INSERT INTO chapters (book_id, chapter_id, title, href, content, text_content, order_index)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            book_id,
+            chapter.id,
+            chapter.title,
+            chapter.href,
+            chapter.content,
+            chapter.text,
+            chapter.order
+        ))
+
+    conn.commit()
+    conn.close()
+    print(f"Saved book '{book.metadata.title}' to database with ID '{book_id}'")
 
 
 # --- CLI ---
@@ -304,7 +372,8 @@ if __name__ == "__main__":
     out_dir = os.path.splitext(epub_file)[0] + "_data"
 
     book_obj = process_epub(epub_file, out_dir)
-    save_to_pickle(book_obj, out_dir)
+    save_to_db(book_obj, out_dir)
+    
     print("\n--- Summary ---")
     print(f"Title: {book_obj.metadata.title}")
     print(f"Authors: {', '.join(book_obj.metadata.authors)}")
